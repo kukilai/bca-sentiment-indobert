@@ -1,0 +1,10 @@
+streamlit>=1.38.0
+onnxruntime>=1.19.0
+tokenizers>=0.20.0
+huggingface_hub>=0.25.0
+numpy>=1.26.0
+pandas>=2.1.0
+openpyxl>=3.1.0
+matplotlib>=3.8.0
+Pillow>=10.0.0
+wordcloud>=1.9.3
