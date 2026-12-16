@@ -232,9 +232,6 @@ def load_onnx_model():
         source_label = f"Hugging Face ({repo_id})"
 
     tokenizer = Tokenizer.from_file(tok_path)
-    tokenizer.enable_truncation(max_length=128)
-    tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
-
     sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
 
     model_info = {
@@ -249,13 +246,24 @@ def load_onnx_model():
     return sess, tokenizer, model_info, source_label
 
 
-def predict_batch_onnx(sess, tokenizer, cleaned_texts: list[str], batch_size: int = 32) -> list[dict]:
+def predict_batch_onnx(sess, tokenizer, cleaned_texts: list[str], batch_size: int = 32, max_length: int = 128) -> list[dict]:
     results = []
     for start in range(0, len(cleaned_texts), batch_size):
         chunk = cleaned_texts[start : start + batch_size]
         encodings = tokenizer.encode_batch(chunk)
-        input_ids = np.array([e.ids for e in encodings], dtype=np.int64)
-        attention_mask = np.array([e.attention_mask for e in encodings], dtype=np.int64)
+
+        batch_ids = []
+        batch_masks = []
+        for e in encodings:
+            ids = list(e.ids)
+            if len(ids) > max_length:
+                ids = ids[: max_length - 1] + [ids[-1]]
+            batch_ids.append(ids)
+            batch_masks.append([1] * len(ids))
+
+        max_len = max(len(x) for x in batch_ids)
+        input_ids = np.array([x + [0] * (max_len - len(x)) for x in batch_ids], dtype=np.int64)
+        attention_mask = np.array([m + [0] * (max_len - len(m)) for m in batch_masks], dtype=np.int64)
 
         logits = sess.run(
             ["logits"],
