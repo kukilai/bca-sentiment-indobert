@@ -16,7 +16,6 @@ import pandas as pd
 import streamlit as st
 from huggingface_hub import hf_hub_download
 from PIL import Image
-from tokenizers import Tokenizer
 from wordcloud import WordCloud
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -204,6 +203,70 @@ def get_theme_palette(dark: bool) -> dict:
     }
 
 
+class PureWordPieceTokenizer:
+    def __init__(self, tok_json_path: str):
+        with open(tok_json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        self.vocab = data["model"]["vocab"]
+        self.unk_id = self.vocab.get("[UNK]", 1)
+        self.cls_id = self.vocab.get("[CLS]", 2)
+        self.sep_id = self.vocab.get("[SEP]", 3)
+        self.pad_id = self.vocab.get("[PAD]", 0)
+
+    def _basic_tokenize(self, text: str) -> list[str]:
+        text = text.lower()
+        out = []
+        buf = []
+        for ch in text:
+            cat = unicodedata.category(ch)
+            if ch.isspace() or cat.startswith("Z"):
+                if buf:
+                    out.append("".join(buf))
+                    buf = []
+            elif cat.startswith("P") or (not ch.isalnum()):
+                if buf:
+                    out.append("".join(buf))
+                    buf = []
+                out.append(ch)
+            else:
+                buf.append(ch)
+        if buf:
+            out.append("".join(buf))
+        return out
+
+    def encode_ids(self, text: str, max_length: int = 128) -> list[int]:
+        ids = [self.cls_id]
+        for word in self._basic_tokenize(text):
+            if word in self.vocab:
+                ids.append(self.vocab[word])
+                continue
+            sub_ids = []
+            start = 0
+            bad = False
+            while start < len(word):
+                end = len(word)
+                found = None
+                while start < end:
+                    substr = word[start:end] if start == 0 else "##" + word[start:end]
+                    if substr in self.vocab:
+                        found = self.vocab[substr]
+                        break
+                    end -= 1
+                if found is None:
+                    bad = True
+                    break
+                sub_ids.append(found)
+                start = end
+            if bad:
+                ids.append(self.unk_id)
+            else:
+                ids.extend(sub_ids)
+        if len(ids) > max_length - 1:
+            ids = ids[: max_length - 1]
+        ids.append(self.sep_id)
+        return ids
+
+
 @st.cache_resource(show_spinner="Memuat model Transformer IndoBERT (ONNX)...")
 def load_onnx_model():
     local_model = LOCAL_ONNX_DIR / "model_quantized.onnx"
@@ -231,7 +294,7 @@ def load_onnx_model():
             info_path = None
         source_label = f"Hugging Face ({repo_id})"
 
-    tokenizer = Tokenizer.from_file(tok_path)
+    tokenizer = PureWordPieceTokenizer(tok_path)
     sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
 
     model_info = {
@@ -250,19 +313,12 @@ def predict_batch_onnx(sess, tokenizer, cleaned_texts: list[str], batch_size: in
     results = []
     for start in range(0, len(cleaned_texts), batch_size):
         chunk = cleaned_texts[start : start + batch_size]
-        encodings = tokenizer.encode_batch(chunk)
-
-        batch_ids = []
-        batch_masks = []
-        for e in encodings:
-            ids = list(e.ids)
-            if len(ids) > max_length:
-                ids = ids[: max_length - 1] + [ids[-1]]
-            batch_ids.append(ids)
-            batch_masks.append([1] * len(ids))
+        batch_ids = [tokenizer.encode_ids(t, max_length=max_length) for t in chunk]
+        batch_masks = [[1] * len(ids) for ids in batch_ids]
 
         max_len = max(len(x) for x in batch_ids)
-        input_ids = np.array([x + [0] * (max_len - len(x)) for x in batch_ids], dtype=np.int64)
+        pad_id = tokenizer.pad_id
+        input_ids = np.array([x + [pad_id] * (max_len - len(x)) for x in batch_ids], dtype=np.int64)
         attention_mask = np.array([m + [0] * (max_len - len(m)) for m in batch_masks], dtype=np.int64)
 
         logits = sess.run(
